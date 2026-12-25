@@ -17,11 +17,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
 use clipboard_rs::{Clipboard, ClipboardContext};
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::Connection;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::AppError;
 use crate::models::{
@@ -571,22 +570,42 @@ fn open_workspace_folder(state: State<'_, AppState>) -> Result<(), String> {
     open::that(path).map_err(|error| format!("无法打开项目文件夹：{error}"))
 }
 
-#[tauri::command]
-fn read_thumbnail(state: State<'_, AppState>, asset_id: String) -> Result<Option<String>, String> {
-    let inner = state
-        .inner
-        .lock()
-        .map_err(|_| "内部状态锁定失败。".to_string())?;
+// Hold the workspace lock only for identity and membership checks. A slow
+// disk read should not block other thumbnails or metadata edits.
+fn thumbnail_for_session(
+    state: &AppState,
+    workspace_id: &str,
+    asset_id: &str,
+) -> Result<PathBuf, String> {
+    let inner = state.inner.lock().map_err(|_| "内部状态锁定失败。".to_string())?;
     let session = inner.as_ref().ok_or_else(no_workspace)?;
-    let asset = db::get_asset(&session.conn, &asset_id)
-        .map_err(to_error)?
-        .ok_or_else(|| "这个素材已不在项目中。".to_string())?;
-    let path = thumbnail_path(&session.path, &asset.id);
-    let Ok(bytes) = std::fs::read(path) else {
-        return Ok(None);
-    };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(Some(format!("data:image/jpeg;base64,{encoded}")))
+    if session.info.id != workspace_id || asset_id.contains(['/', '\\', ':']) {
+        return Err("这个素材已不在项目中。".to_string());
+    }
+    let exists: bool = session.conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM assets WHERE id = ?1)")
+        .and_then(|mut query| query.query_row([asset_id], |row| row.get(0)))
+        .map_err(|error| error.to_string())?;
+    if !exists {
+        return Err("这个素材已不在项目中。".to_string());
+    }
+    Ok(thumbnail_path(&session.path, asset_id))
+}
+
+#[tauri::command]
+async fn read_thumbnail(
+    app: AppHandle,
+    workspace_id: String,
+    asset_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = thumbnail_for_session(&app.state::<AppState>(), &workspace_id, &asset_id)?;
+        // A zero-length response is the missing-thumbnail sentinel. Sending
+        // JPEG bytes directly avoids base64, JSON quoting and two large copies.
+        Ok(tauri::ipc::Response::new(std::fs::read(path).unwrap_or_default()))
+    })
+    .await
+    .map_err(|error| format!("读取缩略图失败：{error}"))?
 }
 
 #[tauri::command]
@@ -686,4 +705,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jingxu");
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_requests_are_scoped_to_the_workspace_and_release_the_lock() {
+        let state = AppState::default();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE assets(id TEXT PRIMARY KEY); INSERT INTO assets VALUES ('asset');").unwrap();
+        let path = std::env::temp_dir();
+        *state.inner.lock().unwrap() = Some(WorkspaceSession {
+            path: path.clone(),
+            db_path: path.clone(),
+            conn,
+            info: WorkspaceInfo {
+                id: "current".into(),
+                path: String::new(),
+                name: String::new(),
+                created_at_ms: 0,
+                last_scanned_at_ms: None,
+            },
+            watcher: None,
+        });
+        assert!(thumbnail_for_session(&state, "old", "asset").is_err());
+        assert!(thumbnail_for_session(&state, "current", "missing").is_err());
+        assert_eq!(thumbnail_for_session(&state, "current", "asset").unwrap(), thumbnail_path(&path, "asset"));
+        assert!(state.inner.try_lock().is_ok());
+    }
 }

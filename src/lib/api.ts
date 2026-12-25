@@ -51,7 +51,7 @@ export interface JingxuApi {
   openAsset(id: string): Promise<void>;
   revealAsset(id: string): Promise<void>;
   openWorkspaceFolder(): Promise<void>;
-  readThumbnail(assetId: string): Promise<string | null>;
+  readThumbnail(assetId: string, workspaceId: string): Promise<string | Blob | null>;
   rebuildThumbnail(id: string): Promise<WorkspaceSnapshot>;
   getAiSettings(): Promise<AiSettingsView>;
   saveAiSettings(input: AiSettingsInput): Promise<AiSettingsView>;
@@ -111,7 +111,11 @@ const tauriApi: JingxuApi = {
   openAsset: (id) => invoke("open_asset", { id }),
   revealAsset: (id) => invoke("reveal_asset", { id }),
   openWorkspaceFolder: () => invoke("open_workspace_folder"),
-  readThumbnail: (assetId) => invoke("read_thumbnail", { assetId }),
+  readThumbnail: async (assetId, workspaceId) => {
+    const response = await invoke<ArrayBuffer | number[]>("read_thumbnail", { assetId, workspaceId });
+    const bytes = Array.isArray(response) ? new Uint8Array(response) : response;
+    return bytes.byteLength ? new Blob([bytes], { type: "image/jpeg" }) : null;
+  },
   rebuildThumbnail: (id) => invoke("rebuild_thumbnail", { id }),
   getAiSettings: () => invoke("get_ai_settings"),
   saveAiSettings: (input) => invoke("save_ai_settings", { input }),

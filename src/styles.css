@@ -6658,6 +6658,27 @@ a {
     pointer-events: none;
   }
   [data-optic="pane"][data-rasterized] > .pane-glass { display: block; }
+  [data-optic="bar"][data-bar-cache] {
+    position: relative;
+    isolation: isolate;
+    background-color: transparent;
+    backdrop-filter: none;
+  }
+  [data-optic="bar"][data-bar-cache] > .pane-glass,
+  [data-optic="bar"][data-bar-cache]::after {
+    display: block;
+    z-index: -1;
+    border-radius: inherit;
+  }
+  /* The canvas covers the host's inset shadow. Keep the original edge
+     above that layer, behind the actual buttons. */
+  [data-optic="bar"][data-bar-cache]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    box-shadow: var(--glass-edge);
+  }
   [data-optic="pane"][data-rasterized]::before { backdrop-filter: none; }
   [data-optic="control"][data-optic] {
     backdrop-filter: saturate(126%) blur(1px) var(--optic);

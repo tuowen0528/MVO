@@ -29,7 +29,7 @@ try {
 
   await checkLayout();
   await expect(page.locator(".window-light")).toHaveText(["", "", ""]);
-  await expect(page.locator(".home-footer")).toContainText("MVO 1.1.2");
+  await expect(page.locator(".home-footer")).toContainText("MVO 1.1.3");
   await controls.hover();
   await expect(controls.locator("svg").first()).toHaveCSS("opacity", "1");
   // A browser preview must never close or minimize the user's browser.

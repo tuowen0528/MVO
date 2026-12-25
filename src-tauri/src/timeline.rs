@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Photos have no intrinsic duration, but a point marker still occupies visual
 /// space. Treat a photo as occupying this short window for lane packing so that
@@ -33,30 +34,54 @@ pub fn assign_lanes(inputs: &[LaneInput]) -> (HashMap<String, usize>, usize) {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut lane_ends: Vec<i64> = Vec::new();
+    // Expire recordings by end time, but always allocate the lowest free
+    // lane. A burst of overlapping photos used to scan every occupied lane
+    // for each photo. Both heap operations are logarithmic in lane count.
+    // For a few lanes the contiguous scan costs less than heap maintenance.
+    // Switch once, on the first interval that actually needs a 33rd lane.
+    let mut small = [0i64; 32];
+    let mut occupied = BinaryHeap::<Reverse<(i64, usize)>>::new();
+    let mut free = BinaryHeap::<Reverse<usize>>::new();
+    let mut count = 0;
     let mut assignment = HashMap::with_capacity(sorted.len());
-
     for clip in sorted {
-        let available = lane_ends
-            .iter()
-            .enumerate()
-            .find(|(_, end)| **end <= clip.start_ms)
-            .map(|(index, _)| index);
-
-        let lane = match available {
-            Some(index) => {
-                lane_ends[index] = clip.end_ms;
-                index
+        if count <= small.len() {
+            let lane = small[..count]
+                .iter()
+                .position(|&end| end <= clip.start_ms)
+                .unwrap_or(count);
+            if lane < small.len() {
+                small[lane] = clip.end_ms;
+                count = count.max(lane + 1);
+                assignment.insert(clip.id.clone(), lane);
+                continue;
             }
+            occupied.extend(
+                small
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, &end)| Reverse((end, lane))),
+            );
+        }
+        while let Some(&Reverse((end, lane))) = occupied.peek() {
+            if end > clip.start_ms {
+                break;
+            }
+            occupied.pop();
+            free.push(Reverse(lane));
+        }
+        let lane = match free.pop() {
+            Some(Reverse(lane)) => lane,
             None => {
-                lane_ends.push(clip.end_ms);
-                lane_ends.len() - 1
+                count += 1;
+                count - 1
             }
         };
+        occupied.push(Reverse((clip.end_ms, lane)));
         assignment.insert(clip.id.clone(), lane);
     }
 
-    (assignment, lane_ends.len())
+    (assignment, count)
 }
 
 #[cfg(test)]
@@ -108,7 +133,11 @@ mod tests {
         ]);
         assert_eq!(count, 3);
         assert_eq!(
-            lanes.values().copied().collect::<std::collections::HashSet<_>>().len(),
+            lanes
+                .values()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
             3
         );
     }
@@ -160,9 +189,40 @@ mod tests {
     fn photos_more_than_one_minute_apart_can_reuse_a_lane() {
         let (lanes, count) = assign_lanes(&[
             clip("photo-a", 500, 500 + PHOTO_LANE_WINDOW_MS),
-            clip("photo-b", 500 + PHOTO_LANE_WINDOW_MS, 500 + 2 * PHOTO_LANE_WINDOW_MS),
+            clip(
+                "photo-b",
+                500 + PHOTO_LANE_WINDOW_MS,
+                500 + 2 * PHOTO_LANE_WINDOW_MS,
+            ),
         ]);
         assert_eq!(count, 1);
         assert_eq!(lanes["photo-a"], lanes["photo-b"]);
+    }
+
+    #[test]
+    fn dense_lane_assignments_match_first_fit_including_ties_and_gaps() {
+        let items: Vec<_> = (0..2048)
+            .map(|i| {
+                let start = (i * 937 % 157) * 50;
+                clip(&i.to_string(), start, start + 50 * (1 + i % 37))
+            })
+            .collect();
+        let (actual, count) = assign_lanes(&items);
+        let mut ordered: Vec<_> = items.iter().collect();
+        ordered.sort_by_key(|x| (x.start_ms, Reverse(x.end_ms), &x.id));
+        let mut ends = Vec::new();
+        for item in ordered {
+            let slot = ends
+                .iter()
+                .position(|end| *end <= item.start_ms)
+                .unwrap_or(ends.len());
+            assert_eq!(actual[&item.id], slot);
+            if slot == ends.len() {
+                ends.push(item.end_ms);
+            } else {
+                ends[slot] = item.end_ms;
+            }
+        }
+        assert_eq!(count, ends.len());
     }
 }

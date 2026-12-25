@@ -1,83 +1,26 @@
 import { AudioLines, Film, Image as ImageIcon, ImageOff } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 
+import { ThumbnailCache } from "../lib/thumbnailCache";
 import { api } from "../lib/api";
 import type { Asset } from "../types";
 
-const thumbnailCache = new Map<string, string | null>();
-const MAX_CACHE_ENTRIES = 220;
-const loadingThumbnails = new Map<string, Promise<string | null>>();
-
-// The grid, timeline and inspector can mount the same frame together.
-// Share one native read and remove its promise once the normal cache takes over.
-function requestThumbnail(key: string, id: string) {
-  const existing = loadingThumbnails.get(key);
-  if (existing) return existing;
-  const request = api.readThumbnail(id)
-    .catch(() => null)
-    .then(value => {
-      remember(key, value);
-      loadingThumbnails.delete(key);
-      return value;
-    });
-  loadingThumbnails.set(key, request);
-  return request;
-}
-
-function remember(key: string, value: string | null) {
-  thumbnailCache.delete(key);
-  thumbnailCache.set(key, value);
-  while (thumbnailCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = thumbnailCache.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    thumbnailCache.delete(oldest);
-  }
-}
+const reads = Math.max(2, Math.min(6, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
+const thumbnails = new ThumbnailCache(reads);
 
 export function useThumbnail(asset: Asset, workspaceId: string) {
-  const key = `${workspaceId}:${asset.id}:${asset.updatedAtMs}`;
-  const [url, setUrl] = useState<string | null>(() => thumbnailCache.get(key) ?? null);
-  const [loading, setLoading] = useState(
-    asset.thumbnailAvailable && !thumbnailCache.has(key),
-  );
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    setFailed(false);
-    if (!asset.thumbnailAvailable) {
-      setUrl(null);
-      setLoading(false);
-      return () => {
-        active = false;
-      };
-    }
-    if (thumbnailCache.has(key)) {
-      const cached = thumbnailCache.get(key) ?? null;
-      setUrl(cached);
-      setLoading(false);
-      return () => {
-        active = false;
-      };
-    }
-    setUrl(null);
-    setLoading(true);
-    requestThumbnail(key, asset.id).then(value => {
-      if (active) {
-        setUrl(value);
-        setLoading(false);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [asset.id, asset.thumbnailAvailable, key]);
-
+  const { id, thumbnailAvailable, updatedAtMs } = asset;
+  const key = thumbnailAvailable ? JSON.stringify([workspaceId, id, updatedAtMs]) : "";
+  const subscribe = useCallback((notify: () => void) => key
+    ? thumbnails.watch(key, () => api.readThumbnail(id, workspaceId), notify)
+    : () => {}, [id, key, workspaceId]);
+  const url = useSyncExternalStore(subscribe, () => key ? thumbnails.peek(key) : null);
+  const [failed, setFailed] = useState<string | null>(null);
   return {
     url,
-    loading,
-    failed: failed || (!loading && !url),
-    markFailed: () => setFailed(true),
+    loading: url === undefined,
+    failed: url === null || (url !== undefined && failed === url),
+    markFailed: () => setFailed(url ?? null),
   };
 }
 

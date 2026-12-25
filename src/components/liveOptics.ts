@@ -1,3 +1,4 @@
+import { createSurfacePool } from "./surfacePool";
 import { paneGlass } from "./paneGlass";
 
 // Each lens samples the compositor's live backdrop. Share the *geometry*
@@ -24,15 +25,15 @@ export function illuminate(el: HTMLElement, level: number, x: number, y: number)
   contacts.get(el)?.(level, x, y);
 }
 
-export function attachOptics(root: SVGSVGElement, surface: (shape: number[]) => string | undefined) {
+export function attachOptics(root: SVGSVGElement) {
   const reduce = matchMedia("(prefers-reduced-transparency: reduce), (forced-colors: active)");
   const ns = "http://www.w3.org/2000/svg";
   const defs = document.createElementNS(ns, "defs");
   root.append(defs);
   const background = paneGlass();
   let serial = 0;
-  const maps = new Map<string, string>();
-  const lenses = new Map<HTMLElement, { filter: SVGFilterElement; key: string; baseline: number }>();
+  const maps = createSurfacePool();
+  const lenses = new Map<HTMLElement, { filter: SVGFilterElement; key: string; baseline: number; bevel?: number }>();
   const resize = new ResizeObserver(entries => {
     // A newly visible row can mount many lenses in a single frame. Do all
     // layout/style reads first so installing one filter can't flush the next.
@@ -45,6 +46,7 @@ export function attachOptics(root: SVGSVGElement, surface: (shape: number[]) => 
       const lens = lenses.get(el);
       if (!lens) continue;
       if (!width || !height) {
+        maps.cancel(el);
         background.remove(el);
         lens.key = "";
         continue;
@@ -58,46 +60,54 @@ export function attachOptics(root: SVGSVGElement, surface: (shape: number[]) => 
       const shape = [width, height, radius, bevel];
       const key = shape.join("/");
       if (lens.key === key) continue;
-      let map = maps.get(key);
-      if (!map) {
-        map = surface(shape);
-        if (!map) continue;
-        if (maps.size >= 96) maps.delete(maps.keys().next().value!);
-        maps.set(key, map);
-      }
+      const cacheable = pane || (bar && !el.matches(".selection-bar"));
+      if (cacheable) background.live(el);
+      const initial = !lens.key;
       lens.key = key;
-      const filter = lens.filter;
-      const template = root.querySelector(panel || pane || bar ? "#glass-panel" : "#glass-control")!;
-      filter.replaceChildren(...Array.from(template.children, child => child.cloneNode(true)));
-      filter.querySelector("feImage")!.setAttribute("href", map);
-      filter.querySelector("feGaussianBlur")?.setAttribute("stdDeviation", panel ? "11" : pane ? "7" : "4");
-      const light = filter.querySelector("feDistantLight")!;
-      light.removeAttribute("id");
-      const shine = filter.querySelector("feSpecularLighting")!;
-      shine.setAttribute("surfaceScale", String(bevel * .88));
-      shine.setAttribute("specularExponent", "17");
-      const rays = [...filter.querySelectorAll("feDisplacementMap")];
-      const respond: Contact = (strength, x, y) => {
-        const gain = lens.baseline + strength;
-        const power = Math.min(1.26, gain * 1.5);
-        const depth = bevel * (panel ? 2.3 : 1.65) * power;
-        rays.forEach((ray, index) => ray.setAttribute("scale",
-          (depth * [1, .963, 1.037][index]).toFixed(2)));
-        // At exactly zero Chromium renders the lighting input as an opaque
-        // dark disc during spring undershoot. Keep it below one 8-bit step.
-        shine.setAttribute("specularConstant", Math.max(.001, .36 * power).toFixed(3));
-        light.setAttribute("azimuth", String(235 + strength * (115 * (x - .5) + 60 * (y - .5))));
-        light.setAttribute("elevation", String(40 + strength * 13 * (.5 - y)));
+      const apply = (map: string) => {
+        if (!el.isConnected || lenses.get(el) !== lens || lens.key !== key) return;
+        // A size-only change doesn't require recreating the SVG graph.
+        if (lens.bevel === bevel && lens.filter.isConnected) {
+          lens.filter.querySelector("feImage")!.setAttribute("href", map);
+          if (cacheable) background.update(el, lens.filter);
+          return;
+        }
+        lens.bevel = bevel;
+        const filter = lens.filter;
+        const template = root.querySelector(panel || pane || bar ? "#glass-panel" : "#glass-control")!;
+        filter.replaceChildren(...Array.from(template.children, child => child.cloneNode(true)));
+        filter.querySelector("feImage")!.setAttribute("href", map);
+        filter.querySelector("feGaussianBlur")?.setAttribute("stdDeviation", panel ? "11" : pane ? "7" : "4");
+        const light = filter.querySelector("feDistantLight")!;
+        light.removeAttribute("id");
+        const shine = filter.querySelector("feSpecularLighting")!;
+        shine.setAttribute("surfaceScale", String(bevel * .88));
+        shine.setAttribute("specularExponent", "17");
+        const rays = [...filter.querySelectorAll("feDisplacementMap")];
+        const respond: Contact = (strength, x, y) => {
+          const gain = lens.baseline + strength;
+          const power = Math.min(1.26, gain * 1.5);
+          const depth = bevel * (panel ? 2.3 : 1.65) * power;
+          rays.forEach((ray, index) => ray.setAttribute("scale",
+            (depth * [1, .963, 1.037][index]).toFixed(2)));
+          // At exactly zero Chromium renders the lighting input as an opaque
+          // dark disc during spring undershoot. Keep it below one 8-bit step.
+          shine.setAttribute("specularConstant", Math.max(.001, .36 * power).toFixed(3));
+          light.setAttribute("azimuth", String(235 + strength * (115 * (x - .5) + 60 * (y - .5))));
+          light.setAttribute("elevation", String(40 + strength * 13 * (.5 - y)));
+        };
+        contacts.set(el, respond);
+        respond(Number(el.style.getPropertyValue("--touch-light")), .5, .5);
+        if (!filter.isConnected) defs.append(filter);
+        el.style.setProperty("--optic", 'url("#' + filter.id + '")');
+        el.dataset.optic = panel ? "panel" : pane ? "pane" : bar ? "bar" : "control";
+        if (cacheable) background.update(el, lens.filter);
       };
-      contacts.set(el, respond);
-      respond(Number(el.style.getPropertyValue("--touch-light")), .5, .5);
-      if (!filter.isConnected) defs.append(filter);
-      el.style.setProperty("--optic", 'url("#' + filter.id + '")');
-      el.dataset.optic = panel ? "panel" : pane ? "pane" : bar ? "bar" : "control";
-      if (pane) background.update(el);
+      maps.request(el, { key, shape, apply }, initial);
     }
   });
   function remove(el: HTMLElement) {
+    maps.cancel(el);
     background.remove(el);
     resize.unobserve(el);
     const filter = lenses.get(el)?.filter;
@@ -166,6 +176,7 @@ export function attachOptics(root: SVGSVGElement, surface: (shape: number[]) => 
     observer.disconnect();
     resize.disconnect();
     lenses.forEach((_, el) => remove(el));
+    maps.dispose();
     background.dispose();
     defs.remove();
   };

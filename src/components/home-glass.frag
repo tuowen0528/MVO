@@ -41,6 +41,8 @@ vec3 transmit(vec2 point, Surface glass, float gap, float blur) {
   vec2 uv = (point * density + origin) / cover;
   vec2 pixelSize = density / cover;
   float lod = max(0., log2(blur * pixelSize.x * imageSize.x));
+  // A ray perpendicular to the plane has exactly zero lateral offset.
+  if (all(equal(glass.normal.xy, vec2(0.)))) return textureLod(scene, uv, lod).rgb;
   vec3 c = textureLod(scene, uv + travel(glass.normal, 1.49, gap) * pixelSize, lod).rgb;
   if (glass.normal.z < .9999) {
     c.r = textureLod(scene, uv + travel(glass.normal, 1.47, gap) * pixelSize, lod).r;
@@ -69,7 +71,12 @@ void main() {
   vec2 halfSize = rect.zw * .5;
   vec2 local = p - rect.xy - halfSize;
   bool panel = material == 3;
-  Surface glass = surface(local, halfSize, panel ? 34. : halfSize.y, panel ? 19. : 7. + lift * 2.);
+  // Away from rounded corners and the bevel all downstream depth terms
+  // are saturated. Skip the normal calculation there, preserving row optics.
+  bool flatPanel = panel && all(greaterThanEqual(halfSize - abs(local), vec2(34.)));
+  Surface glass;
+  if (flatPanel) glass = Surface(34., vec2(0.), vec3(0., 0., 1.));
+  else glass = surface(local, halfSize, panel ? 34. : halfSize.y, panel ? 19. : 7. + lift * 2.);
   if (glass.depth < -.6) discard;
 
   vec2 delta = light - p;
